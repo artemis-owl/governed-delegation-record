@@ -103,6 +103,9 @@ and it fails:
 FAIL (f) session 0070-cloud-run-audit: sessions/0070-cloud-run-audit/packet/corr-f39865b445dc0115/decision_traces.jsonl:1 policy.decision 'allow' != 'deny' (audit verdict FAIL)
 ```
 
+`python3 test_verify.py` plants defects like these in a copy of the record and checks that each is
+refused by name.
+
 ## The overhead, measured
 
 What governing the runs cost, counted from this record's own files and nothing else, at this
@@ -132,7 +135,8 @@ not measured here: time to delivery (a projected row carries one timestamp; ever
 - `rows/` — one file per tenant. Each line is one ledger row projected to seven fields:
   `thread_id`, `timestamp`, `instance`, `executor`, `outcome`, `delivery`, `pr_url`. Goals,
   costs, token counts and session ids are not projected; they live, verbatim, in the packets.
-  A resumed run is a second row with the same `thread_id`, counted as one run.
+  A resumed run is a second row with the same `thread_id` and its own timestamp, counted as one run;
+  the same `thread_id` and timestamp twice is one row recorded twice, and check (c) refuses it.
   A run executed on the vendor's cloud path carries a `cloud-<item>` thread id; its row and packet
   are what `spawner cloud ingest` wrote from the trusted-host audit.
   The four kestrel cloud rows of 2026-10-29/30 read `undelivered` with no `pr_url` because each
@@ -190,7 +194,9 @@ the machine the policy said `deny`, and the packet holds the decision and no evi
 `local` route it said `allow`; the consumer made the call itself and reported it, so the packet
 holds the decision and one evidence record on the same trace, from the consumer and not from the
 policy service's own worker. Check (l) reads each packet for exactly that, and refuses any packet
-in which data classified `confidential` or `restricted` is allowed on a route other than `local`.
+in which data classified as anything but `public` or `internal` is allowed on a route other than
+`local`, the trace's two statements of the classification differ, or the evidence names a route
+other than the one allowed.
 
 The other side of the rule, on 2026-11-16: the same consumer declared `internal` and asked for the
 route off the machine. The policy said `allow`; the consumer made one call to a hosted model and
