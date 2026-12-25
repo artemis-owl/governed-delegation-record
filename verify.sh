@@ -3,6 +3,8 @@
 #
 #   ./verify.sh               check the record; exit 0 when internally consistent,
 #                             exit 1 naming the first failure otherwise. Writes nothing.
+#                             A `missing` line names evidence that is not here to check; it is
+#                             not a pass of that point, and it does not change the exit code.
 #   ./verify.sh --write-sums  (re)write packets/SHA256SUMS, sessions/SHA256SUMS and
 #                             inference/SHA256SUMS and exit 0 without checking.
 #   ./verify.sh --controls    print, per check, the controls it evidences and exit 0 without
@@ -19,6 +21,7 @@ import hashlib
 import json
 import re
 import sys
+from datetime import datetime
 from pathlib import Path
 
 KEYS = ("thread_id", "timestamp", "instance", "executor", "outcome", "delivery", "pr_url")
@@ -35,18 +38,23 @@ SESSIONS = Path("sessions")
 SESSION_SUMS = SESSIONS / "SHA256SUMS"
 INFERENCE = Path("inference")
 INFERENCE_SUMS = INFERENCE / "SHA256SUMS"
-# A data classification that may not leave the machine: an allow for it is on the local route only.
-KEPT_LOCAL = {"confidential", "restricted"}
+# The only data classifications that may leave the machine, as the shipped policy has it: an allow
+# for any other, or for none, is on the local route only.
+MAY_LEAVE = {"public", "internal"}
+# The route a consumer's evidence says the call took, in details.summary.
+ROUTE_RE = re.compile(r"(?:^|\s)route=(\S+)")
 VERIFIER_EXIT_RE = re.compile(r"^packet-verifier exit: \d+$", re.M)
 CONTROLS_MD = Path("CONTROLS.md")
 INSTANCE_KEYS = ("instance", "repo", "about")
 REPO_RE = re.compile(r"^https://github\.com/[^/]+/[^/]+$")
 # The two stated redactions (README "What it holds"), enforced by check (k): no operator home path
 # (/Users/<name>; a cloud run's own /home/user is the vendor VM, not the operator) and no
-# e-mail address in the evidence. An address is local@domain.tld not preceded by a backslash or a
-# word character, so an escaped newline before a decorator ("\\n@pytest.fixture") is not one.
+# e-mail address in the evidence. Both are looked for after unescape(), so an address or a path is
+# found next to a JSON escape ("\\nname@", "\\u003cname@") and a decorator after an escaped newline
+# ("\\n@pytest.fixture") is not an address.
 HOME_RE = re.compile(rb"/Users/[A-Za-z0-9._-]+")
-EMAIL_RE = re.compile(rb"(?<![\\\w.+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
+EMAIL_RE = re.compile(rb"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
+ESCAPE_RE = re.compile(rb"\\+(?:u([0-9a-fA-F]{4})|([nrtbf])|([\"/]))")
 EMAIL_ALLOWED = {b"noreply@anthropic.com"}
 
 # The control map: one row per check, letter -> (title as printed, NIST AI RMF, ISO/IEC 42001,
@@ -132,9 +140,26 @@ def ok(what):
     print(line)
 
 
+def missing(what, detail):
+    line = f"missing {what}: {detail}"
+    PRINTED.append(line)
+    print(line)
+
+
 def fail(what, detail):
     print(f"FAIL {what}: {detail}")
     sys.exit(1)
+
+
+def unescape(data):
+    """The bytes with JSON string escapes, however often nested, read as what they stand for; a
+    control or non-ASCII character reads as a space, so the line count is the file's own."""
+    def char(m):
+        if m.group(1):
+            code = int(m.group(1), 16)
+            return bytes([code]) if 0x20 <= code < 0x7F else b" "
+        return m.group(3) or b" "
+    return ESCAPE_RE.sub(char, data)
 
 
 def packet_dirs():
@@ -309,7 +334,9 @@ def overhead_text():
                 t = repo_of.get(str(json.loads(prepared.read_text(encoding="utf-8")).get("target_repo")).rstrip("/"))
             except json.JSONDecodeError:
                 t = None
-        if t in kept:
+        audit = d / "source" / "audit.json"
+        passed = audit.is_file() and json.loads(audit.read_text(encoding="utf-8")).get("verdict") == "PASS"
+        if t in kept and not passed:
             kept[t] += 1
     head = ("tenant", "rows", "done", "delivered", "delivered/rows", "packets",
             "ingest audit PASS", "ingest audit not PASS", "failed audits kept as sessions")
@@ -374,6 +401,13 @@ def check():
                 fail(what, f"{where} thread_id {r.get('thread_id')!r} does not match ^(run-\\d+|cloud-\\d{4}-[a-z0-9-]+)$")
             if not isinstance(r.get("timestamp"), str) or not TS_RE.match(r["timestamp"]):
                 fail(what, f"{where} timestamp {r.get('timestamp')!r} is not ISO-8601")
+            try:
+                datetime.strptime(r["timestamp"][:19], "%Y-%m-%dT%H:%M:%S")
+            except ValueError:
+                fail(what, f"{where} timestamp {r['timestamp']!r} is not a date and time that exists")
+            # A row from before the ledger had instances is the engine's own.
+            if (r.get("instance") or "kestrel") != f.stem:
+                fail(what, f"{where} instance {r.get('instance')!r} is not the tenant of the file it is in")
             if r.get("outcome") not in OUTCOMES:
                 fail(what, f"{where} outcome {r.get('outcome')!r} not in {sorted(OUTCOMES)}")
             if "delivery" in r and r["delivery"] not in DELIVERIES:
@@ -382,12 +416,15 @@ def check():
     total = sum(len(v) for v in rows.values())
     ok(f"{what} ({total} rows in {len(files)} files: "
        + ", ".join(f"{k} {len(v)}" for k, v in rows.items()) + ")")
+    missing("(a) rows", "a list of every run, so a removed row would not show here")
 
     # (b) delivered rows carry a PR reference
     what = "(b) rows: every delivered row has a pull-request pr_url"
-    delivered = 0
+    delivered, unstated = 0, []
     for inst, lines in rows.items():
         for n, r in lines:
+            if "delivery" not in r:
+                unstated.append(r["thread_id"])
             if r.get("delivery") != "delivered":
                 continue
             delivered += 1
@@ -395,15 +432,24 @@ def check():
             if not isinstance(pr, str) or not PR_RE.match(pr):
                 fail(what, f"rows/{inst}.jsonl:{n} {r['thread_id']} is delivered but pr_url is {json.dumps(pr)}")
     ok(f"{what} ({delivered} delivered)")
+    if unstated:
+        missing("(b) rows", f"whether {len(unstated)} row(s) delivered: {', '.join(unstated)}")
 
-    # (c) resumed runs: a thread_id on more than one line is one run, not a duplicate
-    seen = {}
+    # (c) resumed runs: a thread_id on more than one line is one run, each line with its own
+    # timestamp; the same thread_id and timestamp twice is one row recorded twice
+    seen, at_line = {}, {}
     for inst, lines in rows.items():
-        for _, r in lines:
+        for n, r in lines:
+            where = f"rows/{inst}.jsonl:{n}"
+            first = at_line.setdefault((r["thread_id"], r["timestamp"]), where)
+            if first != where:
+                fail("(c) rows: resumed runs counted, not failed",
+                     f"{where} repeats {first}: {r['thread_id']} at {r['timestamp']}, one row recorded twice")
             seen[r["thread_id"]] = seen.get(r["thread_id"], 0) + 1
     resumed = sorted(t for t, c in seen.items() if c > 1)
     ok(f"(c) rows: resumed runs counted, not failed ({len(resumed)}"
        + (f": {', '.join(resumed)}" if resumed else "") + ")")
+    missing("(c) rows", "a count of attempts per run, so a removed earlier attempt would not show here")
 
     # (d) packets agree with themselves and with the rows
     dirs = packet_dirs()
@@ -451,6 +497,8 @@ def check():
                     fail(what, f"pr_refs.txt line {ref!r} is not the pr_url of any packet row")
             for pr in sorted(row_prs - set(refs)):
                 fail(what, f"packet row pr_url {pr!r} missing from pr_refs.txt")
+        elif row_prs:
+            fail(what, f"pr_refs.txt missing, and the packet rows name {', '.join(sorted(row_prs))}")
         if not runs:
             fail(what, "provenance.yaml has no runs: items")
         prov_prs = {r.get("pr_url") for r in runs}
@@ -460,6 +508,13 @@ def check():
                        f"!= packet rows' pr_url {sorted(map(str, packet_prs))}")
         ok(f"{what}: pr_refs.txt and provenance runs[].pr_url agree with the packet rows "
            f"({', '.join(sorted(row_prs)) or 'none'})")
+    # A cloud run's packet is written at ingest, so each absent one is named; local runs are counted.
+    bare = sorted(set(seen) - {d.name for d in dirs})
+    for tid in (t for t in bare if t.startswith("cloud-")):
+        missing(f"(d) packet {tid}", "the whole packet; rows/ names this cloud run")
+    local = sum(not t.startswith("cloud-") for t in bare)
+    if local:
+        missing("(d) packets", f"a packet for {local} local run(s); only their rows are here")
 
     # (e) packet bytes are pinned
     what = "(e) packets: SHA256SUMS covers every packet file and every sum matches"
@@ -520,14 +575,21 @@ def check():
                         fail(what, f"{path}:{n} policy.decision {got!r} != {want_decision!r} "
                                    f"(audit verdict {verdict})")
             counts[name] = len(recs)
+        if not counts["decision_traces.jsonl"]:
+            fail(what, f"{cdir / 'decision_traces.jsonl'} holds no decision trace")
         result = d / "RESULT.md"
         if not result.is_file():
             fail(what, "RESULT.md missing")
         if not VERIFIER_EXIT_RE.search(result.read_text(encoding="utf-8")):
             fail(what, "RESULT.md has no line matching ^packet-verifier exit: \\d+$")
-        ok(f"{what}: {cdir.name} has {counts['decision_traces.jsonl']} trace(s) and "
-           f"{counts['evidence.jsonl']} evidence record(s); every trace's decision is "
-           f"{want_decision!r} for audit verdict {verdict}; RESULT.md records the packet verifier's exit")
+        if not counts["evidence.jsonl"]:
+            missing(what, f"any evidence record of what was done; {cdir.name} has "
+                          f"{counts['decision_traces.jsonl']} trace(s)")
+        else:
+            ok(f"{what}: {cdir.name} has {counts['decision_traces.jsonl']} trace(s) and "
+               f"{counts['evidence.jsonl']} evidence record(s); every trace's decision is "
+               f"{want_decision!r} for audit verdict {verdict}; RESULT.md records the packet verifier's exit")
+    missing("(f) sessions", "a list of every session, so a removed one would not show here")
 
     # (g) session sources are pinned
     what = "(g) sessions: SHA256SUMS covers every file of every session and every sum matches"
@@ -607,8 +669,14 @@ def check():
             fail(what, f"policy.bundle_hash {policy.get('bundle_hash')!r} is not the hash of {rego} ({bundle})")
         decision, route = policy.get("decision"), request.get("resource")
         classification = attrs.get("data_classification")
+        if not classification:
+            fail(what, f"request.attributes has no data_classification, so whether this data may go to route "
+                       f"{route!r} cannot be judged")
+        if trace.get("data_classification") != classification:
+            fail(what, f"the trace's data_classification {trace.get('data_classification')!r} is not the one in "
+                       f"its request.attributes, {classification!r}")
         if decision == "allow":
-            if classification in KEPT_LOCAL and route != "local":
+            if classification not in MAY_LEAVE and route != "local":
                 fail(what, f"data classified {classification!r} is allowed on route {route!r}, not 'local'")
             if len(evidence) != 1:
                 fail(what, f"an allow carries exactly one evidence record, found {len(evidence)}")
@@ -621,16 +689,26 @@ def check():
                     ((ev.get("details") or {}).get("policy_decision"), "allow", "details.policy_decision")):
                 if got != want:
                     fail(what, f"evidence {field} {got!r} != {want!r}")
+            routes = ROUTE_RE.findall(str((ev.get("details") or {}).get("summary") or ""))
+            if routes != [route]:
+                fail(what, f"evidence details.summary names route(s) {routes}, the decision allowed {route!r}")
             if not producer or producer == "worker":
                 fail(what, f"evidence workload.service_name {producer!r} is not the consumer's")
-            ok(f"{what}: {classification} data allowed on route {route!r}; one evidence record from "
-               f"{producer!r} on the decision's trace")
+            if not trace.get("trace_id"):
+                missing(what, "the trace_id of both records, so nothing ties the evidence to the decision")
+            else:
+                ok(f"{what}: {classification} data allowed on route {route!r}; one evidence record from "
+                   f"{producer!r} on the decision's trace")
         elif decision == "deny":
             if evidence:
                 fail(what, f"a deny carries no evidence, found {len(evidence)} record(s)")
             ok(f"{what}: {classification} data denied on route {route!r}; no evidence record")
+            missing(what, "any statement that the denied call did not run; a withheld evidence record "
+                          "would look the same")
         else:
             fail(what, f"policy.decision {decision!r} is neither 'allow' nor 'deny'")
+
+    missing("(l) inference", "a list of every model call, so a removed packet would not show here")
 
     # (m) governed-inference packet bytes are pinned
     if INFERENCE.is_dir():
@@ -638,30 +716,39 @@ def check():
         n = check_sums(what, INFERENCE_SUMS, expected_inference_sums(), "inference/SHA256SUMS",
                        "inference packet directory")
         ok(f"{what} ({n} files)")
+    else:
+        missing("(m) inference", "the inference/ folder, so there are no packet bytes to compare")
 
     # (k) the stated redactions hold: no home path and no e-mail address in the evidence.
     # Printed before (j), which stays last because it quotes every line above it.
     what = "(k) redaction"
-    scanned = 0
+    scanned, absent = 0, []
     for top in (ROWS, PACKETS, SESSIONS, INFERENCE):
         if not top.is_dir():
+            absent.append(f"{top}/")
             continue
         for f in sorted(p for p in top.rglob("*") if p.is_file()):
-            data = f.read_bytes()
+            data = unescape(f.read_bytes())
             scanned += 1
             m = HOME_RE.search(data)
             if m:
                 fail(what, f"{f} holds a home path: {m.group(0).decode('utf-8', 'replace')}")
             for m in EMAIL_RE.finditer(data):
                 if m.group(0) not in EMAIL_ALLOWED:
-                    fail(what, f"{f} holds an e-mail address at byte {m.start()} (not printed)")
-    ok(f"{what}: no home path and no e-mail address in rows/, packets/, sessions/ or inference/ ({scanned} files)")
+                    line = data.count(b"\n", 0, m.start()) + 1
+                    fail(what, f"{f} holds an e-mail address on line {line} (not printed)")
+    if absent:
+        missing(what, f"{', '.join(absent)}, so not scanned; no home path and no e-mail address in the "
+                      f"{scanned} files that are here")
+    else:
+        ok(f"{what}: no home path and no e-mail address in rows/, packets/, sessions/ or inference/ ({scanned} files)")
 
     # (j) README.md quotes this run's output and the overhead table, byte for byte
     what = "(j) readme"
     pass_line = (f"PASS: record is internally consistent — rows: {total}, delivered: {delivered}, "
                  f"packets: {len(dirs)}, resumed runs: {len(resumed)}, sessions: {len(sessions)}, "
-                 f"inference packets: {len(inference)}")
+                 f"inference packets: {len(inference)}, "
+                 f"missing lines: {sum(l.startswith('missing ') for l in PRINTED)}")
     j_ok = f"ok   {what}: the quoted verifier output and the overhead table in README.md match this run"
     expected = PRINTED + [j_ok, pass_line]
     readme = Path("README.md")

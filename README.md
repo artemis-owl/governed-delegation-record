@@ -21,14 +21,18 @@ the verifier refuses a ledger file with no listed tenant.
 ```
 
 Bash and `python3 -I`, standard library only; no install, no network. Exit 0 when the record
-is internally consistent, exit 1 naming the first failure. Its output on this commit — and
-check (j) fails if this block stops matching what it prints:
+is internally consistent, exit 1 naming the first failure. A `missing` line names evidence that
+is not here to check. It is not a pass of that point, and it does not change the exit code. Its
+output on this commit — and check (j) fails if this block stops matching what it prints:
 
 <!-- verify:begin -->
 ```text
 ok   (a) rows: every line is a well-formed projected row (94 rows in 5 files: artemis 7, kestrel 75, korlith 2, lark 8, practice 2)
+missing (a) rows: a list of every run, so a removed row would not show here
 ok   (b) rows: every delivered row has a pull-request pr_url (72 delivered)
+missing (b) rows: whether 4 row(s) delivered: run-1783957810, run-1785108011, run-1785159637, run-1785516458
 ok   (c) rows: resumed runs counted, not failed (1: run-1788467602)
+missing (c) rows: a count of attempts per run, so a removed earlier attempt would not show here
 ok   (d) packet cloud-0002-downloads-page-links-the-record: provenance and 1 ledger row(s) match rows/
 ok   (d) packet cloud-0002-downloads-page-links-the-record: pr_refs.txt and provenance runs[].pr_url agree with the packet rows (none)
 ok   (d) packet cloud-0003-downloads-page-links-the-record: provenance and 1 ledger row(s) match rows/
@@ -73,20 +77,24 @@ ok   (d) packet cloud-0087-a-sha-the-task-names-is-a-reference: provenance and 1
 ok   (d) packet cloud-0087-a-sha-the-task-names-is-a-reference: pr_refs.txt and provenance runs[].pr_url agree with the packet rows (https://github.com/artemis-owl/kestrel-team/pull/47)
 ok   (d) packet run-1786647187: provenance and 1 ledger row(s) match rows/; ledger_rows.jsonl:1 has no instance, searched rows/kestrel.jsonl
 ok   (d) packet run-1786647187: pr_refs.txt and provenance runs[].pr_url agree with the packet rows (https://github.com/artemis-owl/kestrel-team/pull/15)
+missing (d) packets: a packet for 71 local run(s); only their rows are here
 ok   (e) packets: SHA256SUMS covers every packet file and every sum matches (116 files)
 ok   (f) session 0007-the-boundary-is-chief-editor-not-sole-author: corr-d08f7d5b44d1d6ac has 1 trace(s) and 1 evidence record(s); every trace's decision is 'deny' for audit verdict FAIL; RESULT.md records the packet verifier's exit
 ok   (f) session 0008-the-provenance-check-lands-green-audit-1: corr-3647e23e77b854e6 has 1 trace(s) and 2 evidence record(s); every trace's decision is 'deny' for audit verdict FAIL; RESULT.md records the packet verifier's exit
 ok   (f) session 0070-cloud-run-audit: corr-f39865b445dc0115 has 1 trace(s) and 5 evidence record(s); every trace's decision is 'deny' for audit verdict FAIL; RESULT.md records the packet verifier's exit
+missing (f) sessions: a list of every session, so a removed one would not show here
 ok   (g) sessions: SHA256SUMS covers every file of every session and every sum matches (46 files)
 ok   (h) controls: CONTROLS.md matches the verifier's control table (9 checks)
 ok   (i) instances: every rows file names a listed tenant and every listed tenant has a rows file (5)
 ok   (l) inference corr-157d158779c45a55: confidential data allowed on route 'local'; one evidence record from 'mcp-client' on the decision's trace
 ok   (l) inference corr-87850c72eaeb402d: internal data allowed on route 'anthropic/claude-haiku-5-5'; one evidence record from 'mcp-client' on the decision's trace
 ok   (l) inference corr-ff498d6152d67c2c: confidential data denied on route 'anthropic/claude-haiku-5-5'; no evidence record
+missing (l) inference corr-ff498d6152d67c2c: any statement that the denied call did not run; a withheld evidence record would look the same
+missing (l) inference: a list of every model call, so a removed packet would not show here
 ok   (m) inference: SHA256SUMS covers every packet file and every sum matches (24 files)
 ok   (k) redaction: no home path and no e-mail address in rows/, packets/, sessions/ or inference/ (194 files)
 ok   (j) readme: the quoted verifier output and the overhead table in README.md match this run
-PASS: record is internally consistent — rows: 94, delivered: 72, packets: 22, resumed runs: 1, sessions: 3, inference packets: 3
+PASS: record is internally consistent — rows: 94, delivered: 72, packets: 22, resumed runs: 1, sessions: 3, inference packets: 3, missing lines: 7
 ```
 <!-- verify:end -->
 
@@ -102,6 +110,29 @@ and it fails:
 ```text
 FAIL (f) session 0070-cloud-run-audit: sessions/0070-cloud-run-audit/packet/corr-f39865b445dc0115/decision_traces.jsonl:1 policy.decision 'allow' != 'deny' (audit verdict FAIL)
 ```
+
+`python3 test_verify.py` plants defects like these in a copy of the record and checks that each is
+refused by name.
+
+## What a pass does not show
+
+A pass means the files here agree with each other. It does not mean nothing was taken out. On
+2026-12-25 we tried 33 removals, each on a fresh copy of this record. Every one stopped the run.
+Then we did what a publisher does before publishing: ran `./verify.sh --write-sums`, and replaced
+this README's quoted output with the new output. After that, **15 of the 33 pass**. Three more
+passed at first and are now refused: a delivery's `pr_refs.txt`, a session's decision traces and a
+call's data classification. `test_verify.py` repeats the 15.
+
+| Taken out, and the run still passes | What the output then shows |
+| :- | :- |
+| one row's `delivery`; one cloud run's packet; a session's evidence records; the `trace_id` of a call's decision and evidence; the `inference/` folder (removed twice, for checks (k) and (m)) | a `missing` line that names it |
+| one run's row; the first row of the resumed run; a whole session; one inference packet | only a lower count, and the `missing` line that says no full list exists to compare with |
+| one packet's `cloud/audit.json`; one session's `source/run_log.txt` | only a lower file count |
+| any of the three `SHA256SUMS` files | nothing: `--write-sums` writes it again |
+
+So the verifier catches a removal by anyone who does not also rebuild the record. It cannot catch
+every removal by the publisher. At the least, that would take a list of runs, sessions and calls
+held by someone else, and this record has none.
 
 ## The overhead, measured
 
@@ -132,7 +163,8 @@ not measured here: time to delivery (a projected row carries one timestamp; ever
 - `rows/` — one file per tenant. Each line is one ledger row projected to seven fields:
   `thread_id`, `timestamp`, `instance`, `executor`, `outcome`, `delivery`, `pr_url`. Goals,
   costs, token counts and session ids are not projected; they live, verbatim, in the packets.
-  A resumed run is a second row with the same `thread_id`, counted as one run.
+  A resumed run is a second row with the same `thread_id` and its own timestamp, counted as one run;
+  the same `thread_id` and timestamp twice is one row recorded twice, and check (c) refuses it.
   A run executed on the vendor's cloud path carries a `cloud-<item>` thread id; its row and packet
   are what `spawner cloud ingest` wrote from the trusted-host audit.
   The four kestrel cloud rows of 2026-10-29/30 read `undelivered` with no `pr_url` because each
@@ -190,7 +222,9 @@ the machine the policy said `deny`, and the packet holds the decision and no evi
 `local` route it said `allow`; the consumer made the call itself and reported it, so the packet
 holds the decision and one evidence record on the same trace, from the consumer and not from the
 policy service's own worker. Check (l) reads each packet for exactly that, and refuses any packet
-in which data classified `confidential` or `restricted` is allowed on a route other than `local`.
+in which data classified as anything but `public` or `internal` is allowed on a route other than
+`local`, the trace's two statements of the classification differ, or the evidence names a route
+other than the one allowed.
 
 The other side of the rule, on 2026-11-16: the same consumer declared `internal` and asked for the
 route off the machine. The policy said `allow`; the consumer made one call to a hosted model and
