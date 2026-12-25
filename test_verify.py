@@ -48,15 +48,16 @@ class Record(unittest.TestCase):
         text = re.sub(r"(<!-- overhead:begin -->\n```text\n).*?(\n```)",
                       lambda m: m[1] + table + m[2], readme.read_text(), flags=re.S)
         out = self.run_v()[1].splitlines()
-        oks = [l for l in out if l.startswith("ok ") and "(j)" not in l]
+        oks = [l for l in out if l.startswith(("ok ", "missing ")) and "(j)" not in l]
         n = lambda pat: re.search(pat, "\n".join(oks))[1]
-        dirs = lambda d: sum(p.is_dir() for p in (self.r / d).iterdir())
-        if any(l.startswith("ok   (k)") for l in oks):   # only (j) is left to satisfy
+        dirs = lambda d: sum(p.is_dir() for p in (self.r / d).glob("*"))
+        if any(l.startswith(("ok   (k)", "missing (k)")) for l in oks):   # only (j) is left to satisfy
             oks += ["ok   (j) readme: the quoted verifier output and the overhead table in README.md match this run",
                     f"PASS: record is internally consistent — rows: {n(r'[(]([0-9]+) rows in')}, "
                     f"delivered: {n(r'[(]([0-9]+) delivered')}, packets: {dirs('packets')}, "
                     f"resumed runs: {n(r'not failed [(]([0-9]+)')}, sessions: {dirs('sessions')}, "
-                    f"inference packets: {dirs('inference')}"]
+                    f"inference packets: {dirs('inference')}, "
+                    f"missing lines: {sum(l.startswith('missing ') for l in oks)}"]
         block = "\n".join(oks)
         text = re.sub(r"(<!-- verify:begin -->\n```text\n).*?(\n```)",
                       lambda m: m[1] + block + m[2], text, flags=re.S)
@@ -160,6 +161,61 @@ class Record(unittest.TestCase):
         total = lambda t: int(re.search(r"^all .* (\d+)$", t, re.M)[1])
         self.assertEqual(total(self.run_v("--overhead")[1]), total(old) - 1,
                          "a session whose audit passed is still counted under 'failed audits kept as sessions'")
+
+    def test_model_call_with_no_classification_anywhere(self):
+        for rel in (LOCAL, HOSTED, "inference/corr-ff498d6152d67c2c"):
+            with self.subTest(rel):
+                before = (self.r / rel / "decision_traces.jsonl").read_text()
+                self.edit(f"{rel}/decision_traces.jsonl",
+                          lambda t: (t.pop("data_classification"), t["request"]["attributes"].pop("data_classification")))
+                self.refused("nothing says what the data was", "l")
+                (self.r / rel / "decision_traces.jsonl").write_text(before)
+
+    # README, "What a pass does not show": the removals that still pass once the record is rebuilt.
+    # (name, how, the start of the `missing` line that must name it, or None)
+    def test_removals_that_still_pass_are_the_ones_the_readme_lists(self):
+        def drop_line(rel, tid):
+            def go():
+                f = self.r / rel
+                lines = f.read_text().splitlines()
+                n = next(i for i, l in enumerate(lines) if json.loads(l)["thread_id"] == tid)
+                f.write_text("\n".join(lines[:n] + lines[n + 1:]) + "\n")
+            return go
+
+        def no_trace_id():
+            for name in ("decision_traces", "evidence"):
+                self.edit(f"{LOCAL}/{name}.jsonl", lambda o: o.pop("trace_id"))
+
+        rm = lambda rel: lambda: shutil.rmtree(self.r / rel) if (self.r / rel).is_dir() else (self.r / rel).unlink()
+        evidence = next((SRC / SESSION).glob("packet/corr-*/evidence.jsonl")).relative_to(SRC)
+        cases = [
+            ("a row's delivery", lambda: self.edit("rows/lark.jsonl", lambda o: o.pop("delivery")), "(b) rows: whether 5"),
+            ("a cloud packet", rm(PACKET), f"(d) packet {Path(PACKET).name}: the whole packet"),
+            ("a session's evidence", lambda: (self.r / evidence).write_text(""), f"(f) session {Path(SESSION).name}: any evidence"),
+            ("a call's trace_id", no_trace_id, f"(l) inference {Path(LOCAL).name}: the trace_id"),
+            ("inference/, for (k)", rm("inference"), "(k) redaction: inference/"),
+            ("inference/, for (m)", rm("inference"), "(m) inference: the inference/ folder"),
+            ("a run's row", drop_line("rows/korlith.jsonl", "run-1789577922"), "(a) rows: a list of every run"),
+            ("a first attempt", drop_line("rows/kestrel.jsonl", "run-1788467602"), "(c) rows: a count of attempts"),
+            ("a session", rm(SESSION), "(f) sessions: a list of every session"),
+            ("an inference packet", rm(LOCAL), "(l) inference: a list of every model call"),
+            ("a cloud audit", rm(f"{PACKET}/cloud/audit.json"), None),
+            ("a session's run log", rm("sessions/0007-the-boundary-is-chief-editor-not-sole-author/source/run_log.txt"), None),
+            ("packets' sums", rm("packets/SHA256SUMS"), None),
+            ("sessions' sums", rm("sessions/SHA256SUMS"), None),
+            ("inference's sums", rm("inference/SHA256SUMS"), None),
+        ]
+        for name, remove, line in cases:
+            with self.subTest(name):
+                shutil.rmtree(self.r)
+                shutil.copytree(SRC, self.r, ignore=shutil.ignore_patterns(".git"))
+                remove()
+                self.assertEqual(self.run_v()[0], 1, "passed before the record was rebuilt")
+                rc, out = self.publish()
+                self.assertEqual(rc, 0, out.splitlines()[-1])
+                if line:
+                    self.assertIn(f"missing {line}", out)
+        self.assertIn(f"**{len(cases)} of the 33 pass**", (SRC / "README.md").read_text())
 
 
 if __name__ == "__main__":
