@@ -111,16 +111,21 @@ and it fails:
 FAIL (f) session 0070-cloud-run-audit: sessions/0070-cloud-run-audit/packet/corr-f39865b445dc0115/decision_traces.jsonl:1 policy.decision 'allow' != 'deny' (audit verdict FAIL)
 ```
 
+`python3 test_verify.py` plants defects like these in a copy of the record and checks that each is
+refused by name.
+
 ## What a pass does not show
 
 A pass means the files here agree with each other. It does not mean nothing was taken out. On
 2026-12-25 we tried 33 removals, each on a fresh copy of this record. Every one stopped the run.
 Then we did what a publisher does before publishing: ran `./verify.sh --write-sums`, and replaced
-this README's quoted output with the new output. After that, **18 of the 33 pass**.
+this README's quoted output with the new output. After that, **15 of the 33 pass**. Three more
+passed at first and are now refused: a delivery's `pr_refs.txt`, a session's decision traces and a
+call's data classification. `test_verify.py` repeats the 15.
 
 | Taken out, and the run still passes | What the output then shows |
 | :- | :- |
-| one row's `delivery`; one cloud run's packet; one packet's `pr_refs.txt`; a session's evidence records; a session's decision traces; a call's data classification; the `trace_id` of a call's decision and evidence; the `inference/` folder (removed twice, for checks (k) and (m)) | a `missing` line that names it |
+| one row's `delivery`; one cloud run's packet; a session's evidence records; the `trace_id` of a call's decision and evidence; the `inference/` folder (removed twice, for checks (k) and (m)) | a `missing` line that names it |
 | one run's row; the first row of the resumed run; a whole session; one inference packet | only a lower count, and the `missing` line that says no full list exists to compare with |
 | one packet's `cloud/audit.json`; one session's `source/run_log.txt` | only a lower file count |
 | any of the three `SHA256SUMS` files | nothing: `--write-sums` writes it again |
@@ -158,7 +163,8 @@ not measured here: time to delivery (a projected row carries one timestamp; ever
 - `rows/` — one file per tenant. Each line is one ledger row projected to seven fields:
   `thread_id`, `timestamp`, `instance`, `executor`, `outcome`, `delivery`, `pr_url`. Goals,
   costs, token counts and session ids are not projected; they live, verbatim, in the packets.
-  A resumed run is a second row with the same `thread_id`, counted as one run.
+  A resumed run is a second row with the same `thread_id` and its own timestamp, counted as one run;
+  the same `thread_id` and timestamp twice is one row recorded twice, and check (c) refuses it.
   A run executed on the vendor's cloud path carries a `cloud-<item>` thread id; its row and packet
   are what `spawner cloud ingest` wrote from the trusted-host audit.
   The four kestrel cloud rows of 2026-10-29/30 read `undelivered` with no `pr_url` because each
@@ -216,7 +222,9 @@ the machine the policy said `deny`, and the packet holds the decision and no evi
 `local` route it said `allow`; the consumer made the call itself and reported it, so the packet
 holds the decision and one evidence record on the same trace, from the consumer and not from the
 policy service's own worker. Check (l) reads each packet for exactly that, and refuses any packet
-in which data classified `confidential` or `restricted` is allowed on a route other than `local`.
+in which data classified as anything but `public` or `internal` is allowed on a route other than
+`local`, the trace's two statements of the classification differ, or the evidence names a route
+other than the one allowed.
 
 The other side of the rule, on 2026-11-16: the same consumer declared `internal` and asked for the
 route off the machine. The policy said `allow`; the consumer made one call to a hosted model and
